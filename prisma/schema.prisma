@@ -1,0 +1,445 @@
+// TripMate AI — database schema (PostgreSQL)
+// UUID primary keys, created/updated timestamps, soft deletion on trips.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TripStatus {
+  DRAFT
+  PLANNED
+}
+
+enum TravellerType {
+  ADULT
+  CHILD
+  INFANT
+}
+
+enum SourceStatus {
+  VERIFIED // matched to a real place returned by a places provider
+  UNVERIFIED // suggested by AI, could not be matched to a provider record
+  USER // entered by the user
+}
+
+enum TimeSlot {
+  MORNING
+  AFTERNOON
+  EVENING
+}
+
+enum PriceStatus {
+  UNKNOWN
+  ESTIMATED
+  CONFIRMED
+}
+
+enum ExpenseKind {
+  PLANNED
+  ACTUAL
+}
+
+enum ExpenseCategory {
+  FLIGHTS
+  TRAINS
+  BUSES
+  HOTELS
+  FOOD
+  ACTIVITIES
+  SHOPPING
+  LOCAL_TRANSPORT
+  FUEL
+  OTHER
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String?
+  email        String   @unique
+  passwordHash String?
+  image        String?
+  homeCurrency String   @default("INR") @db.VarChar(3)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  trips       Trip[]
+  savedPlaces SavedPlace[]
+}
+
+model Trip {
+  id                String     @id @default(uuid()) @db.Uuid
+  userId            String     @db.Uuid
+  title             String
+  status            TripStatus @default(DRAFT)
+  startLocationName String?
+  startLatitude     Float?
+  startLongitude    Float?
+  // Calendar dates in the destination's local calendar (no time component).
+  startDate         DateTime   @db.Date
+  endDate           DateTime   @db.Date
+  flexibleDates     Boolean    @default(false)
+  totalDays         Int
+  budgetTotal       Decimal    @db.Decimal(14, 2)
+  currency          String     @db.VarChar(3)
+  budgetTier        String     @default("moderate")
+  travellerType     String     @default("solo")
+  pace              String     @default("balanced")
+  overview          String?
+  summary           String?
+  coverImageUrl     String?
+  // Which engine produced the itinerary: "gemini" | "anthropic" | "rules".
+  generationSource  String?
+  generatedAt       DateTime?
+  deletedAt         DateTime?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  travellers     Traveller[]
+  destinations   Destination[]
+  preference     TripPreference?
+  days           ItineraryDay[]
+  hotels         Hotel[]
+  restaurants    Restaurant[]
+  transportation Transportation[]
+  expenses       Expense[]
+  checklist      TravelChecklist?
+  shares         SharedTrip[]
+
+  @@index([userId, deletedAt])
+  @@index([userId, startDate])
+}
+
+model Traveller {
+  id        String        @id @default(uuid()) @db.Uuid
+  tripId    String        @db.Uuid
+  type      TravellerType
+  count     Int           @default(0)
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, type])
+}
+
+model Destination {
+  id          String   @id @default(uuid()) @db.Uuid
+  tripId      String   @db.Uuid
+  order       Int
+  name        String
+  displayName String
+  country     String?
+  countryCode String?  @db.VarChar(2)
+  latitude    Float
+  longitude   Float
+  // IANA timezone of the destination, e.g. "Asia/Kolkata".
+  timezone    String?
+  currency    String?  @db.VarChar(3)
+  provider    String?
+  providerRef String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  trip Trip           @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  days ItineraryDay[]
+
+  @@unique([tripId, order])
+}
+
+model TripPreference {
+  id                 String   @id @default(uuid()) @db.Uuid
+  tripId             String   @unique @db.Uuid
+  interests          String[]
+  transportModes     String[]
+  accommodationTypes String[]
+  dietary            String[]
+  allergies          String?
+  notes              String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+}
+
+model ItineraryDay {
+  id            String   @id @default(uuid()) @db.Uuid
+  tripId        String   @db.Uuid
+  destinationId String?  @db.Uuid
+  dayNumber     Int
+  date          DateTime @db.Date
+  title         String
+  summary       String?
+  // AI estimate of the day's spend in the trip currency. Always an estimate.
+  estimatedCost Decimal? @db.Decimal(14, 2)
+  weatherNote   String?
+  // True once the user edits anything in this day; regeneration of other days never touches it.
+  userModified  Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  trip        Trip         @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  destination Destination? @relation(fields: [destinationId], references: [id], onDelete: SetNull)
+  activities  Activity[]
+
+  @@unique([tripId, dayNumber])
+}
+
+// Cache of real places returned by a places provider (OpenStreetMap, Wikipedia, Google).
+model Place {
+  id           String   @id @default(uuid()) @db.Uuid
+  provider     String
+  providerRef  String
+  name         String
+  category     String
+  latitude     Float
+  longitude    Float
+  address      String?
+  imageUrl     String?
+  website      String?
+  wikipediaUrl String?
+  openingHours String?
+  rating       Float?
+  raw          Json?
+  fetchedAt    DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  activities  Activity[]
+  hotels      Hotel[]
+  restaurants Restaurant[]
+  savedBy     SavedPlace[]
+
+  @@unique([provider, providerRef])
+  @@index([latitude, longitude])
+}
+
+model Activity {
+  id                   String       @id @default(uuid()) @db.Uuid
+  dayId                String       @db.Uuid
+  placeId              String?      @db.Uuid
+  order                Int
+  timeSlot             TimeSlot     @default(MORNING)
+  name                 String
+  description          String?
+  category             String       @default("attraction")
+  latitude             Float?
+  longitude            Float?
+  address              String?
+  // Local wall-clock times "HH:mm" in the destination timezone. Suggested, not confirmed.
+  startTime            String?      @db.VarChar(5)
+  endTime              String?      @db.VarChar(5)
+  durationMinutes      Int?
+  estimatedCost        Decimal?     @db.Decimal(14, 2)
+  currency             String?      @db.VarChar(3)
+  recommendedVisitTime String?
+  reasonToVisit        String?
+  rainAlternative      String?
+  sourceStatus         SourceStatus @default(UNVERIFIED)
+  isUserModified       Boolean      @default(false)
+  // Leg from the previous activity, computed by a routing provider (never by AI).
+  travelMode           String?
+  travelMeters         Int?
+  travelSeconds        Int?
+  travelSource         String?
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+
+  day   ItineraryDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+  place Place?       @relation(fields: [placeId], references: [id], onDelete: SetNull)
+
+  @@index([dayId, order])
+}
+
+model Hotel {
+  id            String      @id @default(uuid()) @db.Uuid
+  tripId        String      @db.Uuid
+  placeId       String?     @db.Uuid
+  name          String
+  latitude      Float?
+  longitude     Float?
+  address       String?
+  checkIn       DateTime?   @db.Date
+  checkOut      DateTime?   @db.Date
+  priceAmount   Decimal?    @db.Decimal(14, 2)
+  priceCurrency String?     @db.VarChar(3)
+  priceStatus   PriceStatus @default(UNKNOWN)
+  bookingUrl    String?
+  notes         String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  trip  Trip   @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  place Place? @relation(fields: [placeId], references: [id], onDelete: SetNull)
+
+  @@index([tripId])
+}
+
+model Restaurant {
+  id        String   @id @default(uuid()) @db.Uuid
+  tripId    String   @db.Uuid
+  placeId   String?  @db.Uuid
+  name      String
+  cuisine   String?
+  latitude  Float?
+  longitude Float?
+  address   String?
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  trip  Trip   @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  place Place? @relation(fields: [placeId], references: [id], onDelete: SetNull)
+
+  @@index([tripId])
+}
+
+model Transportation {
+  id              String      @id @default(uuid()) @db.Uuid
+  tripId          String      @db.Uuid
+  mode            String
+  fromName        String
+  toName          String
+  fromLatitude    Float?
+  fromLongitude   Float?
+  toLatitude      Float?
+  toLongitude     Float?
+  distanceMeters  Int?
+  durationSeconds Int?
+  costAmount      Decimal?    @db.Decimal(14, 2)
+  costCurrency    String?     @db.VarChar(3)
+  costStatus      PriceStatus @default(UNKNOWN)
+  provider        String?
+  bookingUrl      String?
+  departAt        DateTime?
+  notes           String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId])
+}
+
+model Expense {
+  id           String          @id @default(uuid()) @db.Uuid
+  tripId       String          @db.Uuid
+  kind         ExpenseKind     @default(ACTUAL)
+  category     ExpenseCategory
+  description  String
+  // Original transaction amount and currency.
+  amount       Decimal         @db.Decimal(14, 2)
+  currency     String          @db.VarChar(3)
+  // Converted to the trip's base currency using exchangeRate (1 currency = exchangeRate base).
+  baseAmount   Decimal         @db.Decimal(14, 2)
+  baseCurrency String          @db.VarChar(3)
+  exchangeRate Decimal         @db.Decimal(18, 8)
+  rateSource   String?
+  rateDate     DateTime?       @db.Date
+  spentOn      DateTime        @db.Date
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId, spentOn])
+  @@index([tripId, category])
+}
+
+model SavedPlace {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @db.Uuid
+  placeId     String?  @db.Uuid
+  kind        String   @default("destination")
+  name        String
+  displayName String?
+  country     String?
+  latitude    Float
+  longitude   Float
+  imageUrl    String?
+  // Stable key used to de-duplicate saves, e.g. "osm:R12345" or "geo:15.30,74.12".
+  refKey      String
+  note        String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  place Place? @relation(fields: [placeId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, refKey])
+}
+
+model TravelChecklist {
+  id        String   @id @default(uuid()) @db.Uuid
+  tripId    String   @unique @db.Uuid
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  trip  Trip            @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  items ChecklistItem[]
+}
+
+model ChecklistItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  checklistId String   @db.Uuid
+  category    String
+  label       String
+  note        String?
+  checked     Boolean  @default(false)
+  isCustom    Boolean  @default(false)
+  order       Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  checklist TravelChecklist @relation(fields: [checklistId], references: [id], onDelete: Cascade)
+
+  @@index([checklistId, order])
+}
+
+model CurrencyRate {
+  id        String   @id @default(uuid()) @db.Uuid
+  base      String   @db.VarChar(3)
+  quote     String   @db.VarChar(3)
+  rate      Decimal  @db.Decimal(18, 8)
+  // The date the provider says the rate applies to (ECB publishes on working days).
+  rateDate  DateTime @db.Date
+  source    String
+  fetchedAt DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([base, quote, rateDate])
+  @@index([base, quote, fetchedAt])
+}
+
+model WeatherSnapshot {
+  id        String   @id @default(uuid()) @db.Uuid
+  // Coordinates rounded to 2 decimals, "lat,lng".
+  geoKey    String
+  provider  String
+  data      Json
+  fetchedAt DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([geoKey, provider])
+}
+
+model SharedTrip {
+  id        String    @id @default(uuid()) @db.Uuid
+  tripId    String    @db.Uuid
+  token     String    @unique
+  expiresAt DateTime?
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId])
+}
