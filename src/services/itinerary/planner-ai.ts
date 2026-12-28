@@ -3,7 +3,7 @@ import { z } from "zod";
 import { labelOf, ACCOMMODATION_TYPES, DIETARY, INTERESTS, TRANSPORT_MODES } from "@/constants/trip";
 import { generateStructured } from "@/services/ai/provider";
 import { isWetDay } from "@/services/weather";
-import { normalizeTime, slotForTime, type Candidate, type DaySlot, type DestinationContext, type PlannedActivity, type PlannedDay, type PlanningContext } from "@/services/itinerary/context";
+import { findCandidate, normalizeTime, slotForTime, type Candidate, type DaySlot, type DestinationContext, type PlannedActivity, type PlannedDay, type PlanningContext } from "@/services/itinerary/context";
 import type { AiProviderName } from "@/lib/env";
 
 const text = z.string().trim();
@@ -49,7 +49,7 @@ Hard rules:
 - Times are suggested local times in 24h "HH:mm". Keep days realistic: account for travel between stops, a lunch and a dinner stop when restaurant candidates exist, and the requested pace.
 - Do not repeat a place on different days. Group places that are close to each other on the same day (distances from the centre are given).
 - Respect dietary needs when choosing restaurants, and the interests, budget level and party (children, infants) when choosing activities.
-- When a day's forecast is wet or severe, prefer indoor candidates and give each outdoor activity a "rainAlternative" naming an indoor candidate.
+- When a day's forecast is wet or severe, prefer indoor candidates and give each outdoor activity a "rainAlternative": the full name of an indoor candidate, written out in words (for example "Napier Museum"). Never put a candidate id such as "A25" there.
 - Write concisely and factually. Do not invent facts about a place that are not in its description.
 
 Reply with a single JSON object only, matching this TypeScript type:
@@ -73,7 +73,7 @@ Reply with a single JSON object only, matching this TypeScript type:
       "estimatedCost": number|null,
       "recommendedVisitTime": string|null, // e.g. "Early morning for soft light"
       "reasonToVisit": string|null,
-      "rainAlternative": string|null
+      "rainAlternative": string|null       // a place NAME, never an id
     }]
   }]
 }`;
@@ -152,6 +152,25 @@ function toPlannedDay(day: z.infer<typeof aiDaySchema>): PlannedDay {
   return { dayNumber: day.dayNumber, title: day.title, summary: day.summary, estimatedCost: day.estimatedCost, weatherNote: day.weatherNote, activities };
 }
 
+/**
+ * Models sometimes answer "rainAlternative" with a candidate id ("A25") instead of the place name.
+ * Ids are internal and mean nothing to a traveller, so swap them for the name, or drop the hint.
+ */
+function readableRainAlternative(context: PlanningContext, value: string | null): string | null {
+  if (!value) return null;
+  const named = value.replace(/\b[A-Z]\d{1,3}\b/g, (id) => {
+    const name = findCandidate(context, id)?.place.name;
+    if (!name) return id;
+    return value.toLowerCase().includes(name.toLowerCase()) ? "" : name;
+  });
+  const tidy = named.replace(/\(\s*\)|\[\s*\]/g, "").replace(/\s{2,}/g, " ").replace(/^[\s,;:-]+|[\s,;:-]+$/g, "");
+  return tidy && !/^[A-Z]\d{1,3}$/.test(tidy) ? tidy : null;
+}
+
+function withReadableRainAlternatives(context: PlanningContext, day: PlannedDay): PlannedDay {
+  return { ...day, activities: day.activities.map((activity) => ({ ...activity, rainAlternative: readableRainAlternative(context, activity.rainAlternative) })) };
+}
+
 export interface AiPlanResult {
   provider: AiProviderName;
   overview: string | null;
@@ -181,7 +200,7 @@ export async function planDaysWithAi(context: PlanningContext, slots: DaySlot[],
 
   const { data, provider } = await generateStructured({ system: SYSTEM, prompt, schema: aiPlanSchema, maxTokens: 16_000 });
   const wanted = new Set(slots.map((slot) => slot.dayNumber));
-  const days = data.days.filter((day) => wanted.has(day.dayNumber)).map(toPlannedDay);
+  const days = data.days.filter((day) => wanted.has(day.dayNumber)).map(toPlannedDay).map((day) => withReadableRainAlternatives(context, day));
   if (!days.length) throw new Error("Model returned no usable days");
   return { provider, overview: data.overview, summary: data.summary, days };
 }
@@ -209,6 +228,6 @@ export async function replaceActivityWithAi(
     `CANDIDATES (id | name | type | notes):\n${lines.join("\n") || "(none found)"}`,
   ].join("\n");
   const { data, provider } = await generateStructured({ system: SYSTEM, prompt, schema: replacementSchema, maxTokens: 4000 });
-  const planned = toPlannedDay({ dayNumber: slot.dayNumber, title: "x", summary: null, estimatedCost: null, weatherNote: null, activities: [data.activity] });
+  const planned = withReadableRainAlternatives(context, toPlannedDay({ dayNumber: slot.dayNumber, title: "x", summary: null, estimatedCost: null, weatherNote: null, activities: [data.activity] }));
   return { provider, activity: planned.activities[0] };
 }

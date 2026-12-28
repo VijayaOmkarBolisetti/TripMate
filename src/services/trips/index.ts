@@ -46,7 +46,8 @@ export function toActivityDTO(activity: ActivityRecord): ActivityDTO {
     currency: activity.currency,
     recommendedVisitTime: activity.recommendedVisitTime,
     reasonToVisit: activity.reasonToVisit,
-    rainAlternative: activity.rainAlternative,
+    // Trips planned before the fix may hold a bare internal id ("A25") here; never show that.
+    rainAlternative: activity.rainAlternative && !/^[A-Z]\d{1,3}$/.test(activity.rainAlternative.trim()) ? activity.rainAlternative : null,
     sourceStatus: activity.sourceStatus,
     isUserModified: activity.isUserModified,
     travelMode: activity.travelMode,
